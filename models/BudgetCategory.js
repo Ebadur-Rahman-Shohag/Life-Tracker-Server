@@ -15,7 +15,10 @@ const budgetCategorySchema = new mongoose.Schema(
 
 budgetCategorySchema.index({ userId: 1, type: 1 });
 budgetCategorySchema.index({ userId: 1, isActive: 1 });
-// Unique index to prevent duplicate categories per user
-budgetCategorySchema.index({ userId: 1, name: 1, type: 1 }, { unique: true });
+// Unique among active categories only (soft-deleted names can be reused / reactivated)
+budgetCategorySchema.index(
+  { userId: 1, name: 1, type: 1 },
+  { unique: true, partialFilterExpression: { isActive: true }, name: 'userId_1_name_1_type_1_active' }
+);
 
 export default mongoose.model('BudgetCategory', budgetCategorySchema);

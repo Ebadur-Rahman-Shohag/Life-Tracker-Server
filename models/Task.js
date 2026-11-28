@@ -12,6 +12,8 @@ const taskSchema = new mongoose.Schema(
     priority: { type: String, enum: ['low', 'medium', 'high'], default: 'medium' },
     notes: { type: String, trim: true, default: '' },
     recurrenceRule: { type: String, enum: ['daily', 'weekly', 'weekdays'], default: null },
+    /** 0=Sun … 6=Sat; only for weekly. Null for other rules / legacy rows. */
+    recurrenceWeekday: { type: Number, min: 0, max: 6, default: null },
   },
   { timestamps: true }
 );

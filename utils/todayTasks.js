@@ -1,12 +1,9 @@
 import Task from '../models/Task.js';
 import TaskCompletion from '../models/TaskCompletion.js';
-
-function recurringRulesForDate(d) {
-  const day = d.getDay();
-  const rules = ['daily', 'weekly'];
-  if (day >= 1 && day <= 5) rules.push('weekdays');
-  return rules;
-}
+import {
+  recurringCandidateFilter,
+  filterRecurringForDate,
+} from './recurringTasks.js';
 
 /**
  * Return today's task completion counts (one-off + recurring for a given day).
@@ -23,16 +20,12 @@ export async function getTodayTaskCounts(userId, dateInput = new Date()) {
     $or: [{ recurrenceRule: null }, { recurrenceRule: { $exists: false } }],
   };
 
-  const recurringFilter = {
-    userId,
-    projectId: null,
-    recurrenceRule: { $in: recurringRulesForDate(d) },
-  };
-
-  const [oneOffTasks, matchingRecurring] = await Promise.all([
+  const [oneOffTasks, recurringCandidates] = await Promise.all([
     Task.find(oneOffFilter).lean(),
-    Task.find(recurringFilter).lean(),
+    Task.find(recurringCandidateFilter(userId)).lean(),
   ]);
+
+  const matchingRecurring = filterRecurringForDate(recurringCandidates, d);
 
   const recurringIds = matchingRecurring.map((t) => t._id);
   let completions = [];

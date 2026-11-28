@@ -77,7 +77,8 @@ router.get(
       const tag = req.query.tag?.trim();
       if (tag) {
         const safe = escapeRegexString(tag);
-        filter.tags = { $elemMatch: { $regex: safe, $options: 'i' } };
+        // Exact tag match (case-insensitive), not substring
+        filter.tags = { $elemMatch: { $regex: `^${safe}$`, $options: 'i' } };
       }
       const fav = parseBool(req.query.favorite);
       if (fav === true) filter.isFavorite = true;

@@ -17,7 +17,12 @@ import budgetRoutes from './routes/budget.js';
 import noteRoutes from './routes/notes.js';
 import referenceRoutes from './routes/references.js';
 import dashboardRoutes from './routes/dashboard.js';
+import pomodoroRoutes from './routes/pomodoro.js';
+import journalRoutes from './routes/journal.js';
+import insightsRoutes from './routes/insights.js';
+import notificationRoutes from './routes/notifications.js';
 import { backfillNoteSearchText } from './jobs/backfillNoteSearchText.js';
+import { syncCategoryIndexes } from './utils/syncCategoryIndexes.js';
 
 assertProductionJwtConfig();
 
@@ -46,6 +51,10 @@ app.use('/api/budget', budgetRoutes);
 app.use('/api/notes', noteRoutes);
 app.use('/api/references', referenceRoutes);
 app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/pomodoro', pomodoroRoutes);
+app.use('/api/journal', journalRoutes);
+app.use('/api/insights', insightsRoutes);
+app.use('/api/notifications', notificationRoutes);
 
 app.get('/api/health', (_, res) => res.json({ ok: true }));
 
@@ -60,7 +69,12 @@ app.use((err, _req, res, _next) => {
 
 mongoose
   .connect(process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/life-tracker')
-  .then(() => {
+  .then(async () => {
+    try {
+      await syncCategoryIndexes();
+    } catch (e) {
+      console.error('[indexes] category index sync failed:', e);
+    }
     backfillNoteSearchText().catch((e) => console.error('[notes] searchText backfill failed:', e));
     app.listen(PORT, () => console.log(`Server running on http://localhost:${PORT}`));
   })

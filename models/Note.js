@@ -15,6 +15,15 @@ const noteSchema = new mongoose.Schema(
     color: { type: String, default: '' },
     archived: { type: Boolean, default: false },
     projectIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Project' }],
+    /** Parent note for nested pages; null = root. */
+    parentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Note',
+      default: null,
+      index: true,
+    },
+    /** Emoji / short glyph shown in tree and editor. */
+    icon: { type: String, default: '', trim: true, maxlength: 16 },
   },
   { timestamps: true }
 );
@@ -22,5 +31,6 @@ const noteSchema = new mongoose.Schema(
 noteSchema.index({ userId: 1, archived: 1, updatedAt: -1 });
 noteSchema.index({ userId: 1, category: 1, archived: 1, updatedAt: -1 });
 noteSchema.index({ userId: 1, projectIds: 1 });
+noteSchema.index({ userId: 1, parentId: 1, archived: 1, updatedAt: -1 });
 
 export default mongoose.model('Note', noteSchema);

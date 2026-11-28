@@ -23,6 +23,22 @@ function parseQueryBool(v) {
   if (v === false || v === 'false') return false;
   return undefined;
 }
+
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Sibling uniqueness: same user + same parent (null for top-level), case-insensitive trimmed name. */
+async function findSiblingWithName({ userId, parentId, name, excludeId }) {
+  const filter = {
+    userId,
+    parentId: parentId || null,
+    name: { $regex: new RegExp(`^${escapeRegex(name.trim())}$`, 'i') },
+  };
+  if (excludeId) filter._id = { $ne: excludeId };
+  return Project.findOne(filter).lean();
+}
+
 router.use(protect);
 
 function filterProjectsForList(allProjects, { includeArchived, archivedOnly, parentId }) {
@@ -136,7 +152,12 @@ router.get('/:id', async (req, res) => {
 router.post(
   '/',
   [
-    body('name').trim().notEmpty().withMessage('Name is required'),
+    body('name')
+      .trim()
+      .notEmpty()
+      .withMessage('Name is required')
+      .isLength({ max: 100 })
+      .withMessage('Name must be at most 100 characters'),
     body('description').optional().trim(),
     body('parentId').optional().isMongoId(),
   ],
@@ -149,12 +170,17 @@ router.post(
       if (!parentProject) return res.status(404).json({ message: 'Parent project not found' });
     }
 
-    const orderFilter = { userId: req.user._id };
-    if (req.body.parentId) {
-      orderFilter.parentId = req.body.parentId;
-    } else {
-      orderFilter.parentId = null;
+    const parentId = req.body.parentId || null;
+    const duplicate = await findSiblingWithName({
+      userId: req.user._id,
+      parentId,
+      name: req.body.name,
+    });
+    if (duplicate) {
+      return res.status(400).json({ message: 'A project with this name already exists' });
     }
+
+    const orderFilter = { userId: req.user._id, parentId };
     const maxOrderProject = await Project.findOne(orderFilter).sort({ order: -1 }).lean();
     const nextOrder = maxOrderProject ? (maxOrderProject.order ?? 0) + 1 : 0;
 
@@ -162,7 +188,7 @@ router.post(
       userId: req.user._id,
       name: req.body.name,
       description: req.body.description || '',
-      parentId: req.body.parentId || null,
+      parentId,
       order: nextOrder,
     });
     res.status(201).json(project);
@@ -172,7 +198,12 @@ router.post(
 router.put(
   '/:id',
   [
-    body('name').optional().trim().notEmpty(),
+    body('name')
+      .optional()
+      .trim()
+      .notEmpty()
+      .isLength({ max: 100 })
+      .withMessage('Name must be at most 100 characters'),
     body('description').optional().trim(),
     body('archived').optional().isBoolean(),
     body('parentId').optional(),
@@ -193,6 +224,21 @@ router.put(
       const descendants = getDescendantIds(req.params.id, childrenByParent);
       if (descendants.some((id) => id.toString() === req.body.parentId)) {
         return res.status(400).json({ message: 'Cannot set a descendant as parent (circular reference)' });
+      }
+    }
+
+    const nextParentId =
+      req.body.parentId !== undefined ? req.body.parentId || null : project.parentId;
+    const nextName = req.body.name !== undefined ? req.body.name : project.name;
+    if (req.body.name !== undefined || req.body.parentId !== undefined) {
+      const duplicate = await findSiblingWithName({
+        userId: req.user._id,
+        parentId: nextParentId,
+        name: nextName,
+        excludeId: project._id,
+      });
+      if (duplicate) {
+        return res.status(400).json({ message: 'A project with this name already exists' });
       }
     }
 

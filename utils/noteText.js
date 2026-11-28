@@ -5,6 +5,9 @@ function extractTextFromNode(node) {
   if (node == null) return '';
   if (typeof node === 'string') return node;
   if (typeof node.text === 'string') return node.text;
+  if (node.type === 'noteLink' && node.attrs?.title) {
+    return String(node.attrs.title);
+  }
   if (Array.isArray(node.content)) {
     return node.content.map((child) => extractTextFromNode(child)).join(' ');
   }
@@ -58,6 +61,7 @@ const ALLOWED_NODE_TYPES = new Set([
   'taskList',
   'taskItem',
   'image',
+  'noteLink',
 ]);
 
 const MAX_DOC_DEPTH = 48;

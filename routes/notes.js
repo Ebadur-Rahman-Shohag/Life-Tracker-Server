@@ -11,6 +11,14 @@ import {
   isValidDocBlocks,
   MAX_BLOCKS_JSON_BYTES,
 } from '../utils/noteText.js';
+import {
+  buildNoteTree,
+  buildChildrenMap,
+  buildNotesById,
+  buildAncestorChain,
+  collectDescendantIds,
+  isDescendantOrSelf,
+} from '../utils/noteTree.js';
 import { sendServerError } from '../utils/apiResponse.js';
 
 const router = express.Router();
@@ -18,7 +26,16 @@ router.use(protect);
 
 /** List/gallery projection — excludes heavy `blocks` payload. */
 export const NOTE_LIST_FIELDS =
-  'title category isFavorite tags projectIds archived updatedAt createdAt searchText content';
+  'title category isFavorite tags projectIds archived updatedAt createdAt searchText content parentId icon';
+
+const NOTE_TREE_FIELDS = '_id title icon parentId archived updatedAt';
+
+/** parentId: omit | null | '' | mongoId */
+function parseParentIdInput(value) {
+  if (value === undefined) return undefined;
+  if (value === null || value === '' || value === 'null') return null;
+  return value;
+}
 
 function blocksBodyValidator(field = 'blocks') {
   return body(field).optional().custom((value) => {
@@ -28,6 +45,24 @@ function blocksBodyValidator(field = 'blocks') {
     return true;
   });
 }
+
+/** Case-insensitive exact name match for active categories. */
+function categoryNameFilter(userId, name, excludeId = null) {
+  const filter = {
+    userId,
+    isActive: true,
+    name: { $regex: `^${escapeRegexString(name)}$`, $options: 'i' },
+  };
+  if (excludeId) filter._id = { $ne: excludeId };
+  return filter;
+}
+
+const tagLengthValidator = body('tags.*')
+  .optional()
+  .isString()
+  .trim()
+  .isLength({ max: 30 })
+  .withMessage('Tags can be at most 30 characters');
 
 // Prevent caching for GET requests
 router.use((req, res, next) => {
@@ -77,16 +112,32 @@ router.post(
     try {
       const { name, icon, color, order } = req.body;
       const trimmedName = name.trim();
+      const nextIcon = icon || '';
+      const nextColor = color || '#10b981';
 
-      const existing = await NoteCategory.findOne({
-        userId: req.user._id,
-        name: trimmedName,
-      });
+      const activeExisting = await NoteCategory.findOne(
+        categoryNameFilter(req.user._id, trimmedName)
+      );
 
-      if (existing) {
+      if (activeExisting) {
         return res.status(400).json({
           message: `A category with the name "${trimmedName}" already exists`,
         });
+      }
+
+      const inactiveExisting = await NoteCategory.findOne({
+        userId: req.user._id,
+        isActive: false,
+        name: { $regex: `^${escapeRegexString(trimmedName)}$`, $options: 'i' },
+      });
+
+      if (inactiveExisting) {
+        inactiveExisting.isActive = true;
+        inactiveExisting.icon = nextIcon;
+        inactiveExisting.color = nextColor;
+        if (order !== undefined) inactiveExisting.order = order;
+        await inactiveExisting.save();
+        return res.status(200).json(inactiveExisting);
       }
 
       let categoryOrder = order;
@@ -98,8 +149,8 @@ router.post(
       const category = await NoteCategory.create({
         userId: req.user._id,
         name: trimmedName,
-        icon: icon || '',
-        color: color || '#10b981',
+        icon: nextIcon,
+        color: nextColor,
         order: categoryOrder,
       });
       res.status(201).json(category);
@@ -173,15 +224,20 @@ router.put(
 
       if (req.body.name !== undefined) {
         const trimmedName = req.body.name.trim();
-        const existing = await NoteCategory.findOne({
-          userId: req.user._id,
-          name: trimmedName,
-          _id: { $ne: req.params.id },
-        });
+        const existing = await NoteCategory.findOne(
+          categoryNameFilter(req.user._id, trimmedName, req.params.id)
+        );
         if (existing) {
           return res.status(400).json({
             message: `A category with the name "${trimmedName}" already exists`,
           });
+        }
+        const oldName = category.name;
+        if (trimmedName !== oldName) {
+          await Note.updateMany(
+            { userId: req.user._id, category: oldName },
+            { $set: { category: trimmedName } }
+          );
         }
         category.name = trimmedName;
       }
@@ -230,8 +286,9 @@ router.get(
     query('category').optional().trim(),
     query('archived').optional().isIn(['true', 'false']),
     query('favoriteOnly').optional().isIn(['true', 'false']),
-    query('search').optional().trim().isLength({ max: 200 }),
+    query('search').optional().trim().isLength({ max: 200 }).withMessage('Search is too long (max 200 characters).'),
     query('projectId').optional().isMongoId(),
+    query('parentId').optional(),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -259,41 +316,109 @@ router.get(
         filter.projectIds = projectId;
       }
 
+      if (req.query.parentId !== undefined) {
+        const parentId = parseParentIdInput(req.query.parentId);
+        if (parentId === null) {
+          filter.$or = [{ parentId: null }, { parentId: { $exists: false } }];
+        } else if (parentId) {
+          if (!/^[a-fA-F0-9]{24}$/.test(String(parentId))) {
+            return res.status(400).json({ message: 'Invalid parentId' });
+          }
+          filter.parentId = parentId;
+        }
+      }
+
       const search = req.query.search?.trim();
       if (search) {
         const safe = escapeRegexString(search);
         const rx = new RegExp(safe, 'i');
-        filter.$or = [
+        const searchOr = [
           { title: rx },
           { content: rx },
           { searchText: rx },
           { category: rx },
           { tags: { $elemMatch: { $regex: safe, $options: 'i' } } },
         ];
+        if (filter.$or) {
+          filter.$and = [{ $or: filter.$or }, { $or: searchOr }];
+          delete filter.$or;
+        } else {
+          filter.$or = searchOr;
+        }
       }
 
       const notes = await Note.find(filter)
         .select(NOTE_LIST_FIELDS)
         .sort({ updatedAt: -1, createdAt: -1 })
         .lean();
-      res.json(notes);
+
+      // Best-effort parent titles for gallery badges
+      const parentIds = [
+        ...new Set(
+          notes
+            .map((n) => (n.parentId ? n.parentId.toString() : null))
+            .filter(Boolean)
+        ),
+      ];
+      let parentTitleById = new Map();
+      if (parentIds.length) {
+        const parents = await Note.find({
+          _id: { $in: parentIds },
+          userId: req.user._id,
+        })
+          .select('_id title')
+          .lean();
+        parentTitleById = new Map(parents.map((p) => [p._id.toString(), p.title]));
+      }
+
+      res.json(
+        notes.map((n) => ({
+          ...n,
+          parentTitle: n.parentId
+            ? parentTitleById.get(n.parentId.toString()) || null
+            : null,
+        }))
+      );
     } catch (err) {
       sendServerError(res, err);
     }
   }
 );
 
+// GET /api/notes/tree - nested page tree for sidebar
+router.get('/tree', async (req, res) => {
+  try {
+    const filter = { userId: req.user._id };
+    const includeArchived = parseBool(req.query.includeArchived) === true;
+    if (!includeArchived) {
+      filter.archived = false;
+    }
+
+    const notes = await Note.find(filter).select(NOTE_TREE_FIELDS).lean();
+    res.json(buildNoteTree(notes));
+  } catch (err) {
+    sendServerError(res, err);
+  }
+});
+
 // GET /api/notes/stats - basic counts for sidebar
 router.get('/stats', async (req, res) => {
   try {
     const userId = req.user._id;
+
+    // Gallery / All / category badges count root notes only (nested live in Pages tree).
+    const rootActiveMatch = {
+      userId,
+      archived: false,
+      $or: [{ parentId: null }, { parentId: { $exists: false } }],
+    };
 
     const activeCategories = await NoteCategory.find({ userId, isActive: true })
       .sort({ order: 1, name: 1 })
       .lean();
 
     const noteCountsByCategory = await Note.aggregate([
-      { $match: { userId, archived: false } },
+      { $match: rootActiveMatch },
       { $group: { _id: '$category', count: { $sum: 1 } } },
     ]);
 
@@ -321,7 +446,7 @@ router.get('/stats', async (req, res) => {
     const [favoritesCount, archivedCount, totalActiveCount] = await Promise.all([
       Note.countDocuments({ userId, archived: false, isFavorite: true }),
       Note.countDocuments({ userId, archived: true }),
-      Note.countDocuments({ userId, archived: false }),
+      Note.countDocuments(rootActiveMatch),
     ]);
 
     res.json({
@@ -345,11 +470,19 @@ router.post(
     body('category').optional().trim().isLength({ max: 60 }),
     body('isFavorite').optional().isBoolean(),
     body('tags').optional().isArray(),
-    body('tags.*').optional().isString().trim().isLength({ max: 30 }),
+    tagLengthValidator,
     body('color').optional().isString().trim().isLength({ max: 30 }),
     body('archived').optional().isBoolean(),
     body('projectIds').optional().isArray(),
     body('projectIds.*').optional().isMongoId(),
+    body('parentId')
+      .optional({ nullable: true })
+      .custom((value) => {
+        if (value === null || value === '' || value === 'null') return true;
+        if (typeof value === 'string' && /^[a-fA-F0-9]{24}$/.test(value)) return true;
+        throw new Error('Invalid parentId');
+      }),
+    body('icon').optional().isString().trim().isLength({ max: 16 }),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -367,6 +500,16 @@ router.post(
         }
       }
 
+      let parentId = parseParentIdInput(req.body.parentId);
+      if (parentId) {
+        const parent = await Note.findOne({ _id: parentId, userId: req.user._id }).select('_id').lean();
+        if (!parent) {
+          return res.status(400).json({ message: 'Parent note not found' });
+        }
+      } else {
+        parentId = null;
+      }
+
       const noteData = {
         userId: req.user._id,
         title: req.body.title,
@@ -376,6 +519,8 @@ router.post(
         color: req.body.color || '',
         archived: !!req.body.archived,
         projectIds: projectIds,
+        parentId,
+        icon: typeof req.body.icon === 'string' ? req.body.icon.trim().slice(0, 16) : '',
       };
 
       if (req.body.blocks && isValidDocBlocks(req.body.blocks)) {
@@ -390,6 +535,59 @@ router.post(
 
       const note = await Note.create(noteData);
       res.status(201).json(note);
+    } catch (err) {
+      sendServerError(res, err);
+    }
+  }
+);
+
+// GET /api/notes/:id/ancestors - breadcrumb chain (root → parent)
+router.get(
+  '/:id/ancestors',
+  [param('id').isMongoId()],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+    try {
+      const note = await Note.findOne({ _id: req.params.id, userId: req.user._id })
+        .select('_id parentId title icon')
+        .lean();
+      if (!note) return res.status(404).json({ message: 'Note not found' });
+
+      const all = await Note.find({ userId: req.user._id })
+        .select('_id parentId title icon')
+        .lean();
+      const ancestors = buildAncestorChain(note, buildNotesById(all));
+      res.json(ancestors);
+    } catch (err) {
+      sendServerError(res, err);
+    }
+  }
+);
+
+// GET /api/notes/:id/children - direct children
+router.get(
+  '/:id/children',
+  [param('id').isMongoId()],
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+    try {
+      const parent = await Note.findOne({ _id: req.params.id, userId: req.user._id })
+        .select('_id')
+        .lean();
+      if (!parent) return res.status(404).json({ message: 'Note not found' });
+
+      const children = await Note.find({
+        userId: req.user._id,
+        parentId: req.params.id,
+      })
+        .select('_id title icon archived updatedAt parentId')
+        .sort({ title: 1, updatedAt: -1 })
+        .lean();
+      res.json(children);
     } catch (err) {
       sendServerError(res, err);
     }
@@ -421,11 +619,19 @@ router.put(
     body('category').optional().trim().isLength({ max: 60 }),
     body('isFavorite').optional().isBoolean(),
     body('tags').optional().isArray(),
-    body('tags.*').optional().isString().trim().isLength({ max: 30 }),
+    tagLengthValidator,
     body('color').optional().isString().trim().isLength({ max: 30 }),
     body('archived').optional().isBoolean(),
     body('projectIds').optional().isArray(),
     body('projectIds.*').optional().isMongoId(),
+    body('parentId')
+      .optional({ nullable: true })
+      .custom((value) => {
+        if (value === null || value === '' || value === 'null') return true;
+        if (typeof value === 'string' && /^[a-fA-F0-9]{24}$/.test(value)) return true;
+        throw new Error('Invalid parentId');
+      }),
+    body('icon').optional().isString().trim().isLength({ max: 16 }),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -455,6 +661,32 @@ router.put(
       if (req.body.tags !== undefined) note.tags = Array.isArray(req.body.tags) ? req.body.tags.filter(Boolean) : [];
       if (req.body.color !== undefined) note.color = req.body.color || '';
       if (req.body.archived !== undefined) note.archived = req.body.archived;
+      if (req.body.icon !== undefined) {
+        note.icon = typeof req.body.icon === 'string' ? req.body.icon.trim().slice(0, 16) : '';
+      }
+
+      if (req.body.parentId !== undefined) {
+        const nextParentId = parseParentIdInput(req.body.parentId);
+        if (nextParentId === null) {
+          note.parentId = null;
+        } else {
+          if (nextParentId.toString() === note._id.toString()) {
+            return res.status(400).json({ message: 'A note cannot be its own parent' });
+          }
+          const parent = await Note.findOne({ _id: nextParentId, userId: req.user._id })
+            .select('_id')
+            .lean();
+          if (!parent) {
+            return res.status(400).json({ message: 'Parent note not found' });
+          }
+          const all = await Note.find({ userId: req.user._id }).select('_id parentId').lean();
+          const childrenByParent = buildChildrenMap(all);
+          if (isDescendantOrSelf(note._id, nextParentId, childrenByParent)) {
+            return res.status(400).json({ message: 'Cannot move a note under its own descendant' });
+          }
+          note.parentId = nextParentId;
+        }
+      }
 
       if (req.body.blocks !== undefined && isValidDocBlocks(req.body.blocks)) {
         if (blocksPayloadByteLength(req.body.blocks) > MAX_BLOCKS_JSON_BYTES) {
@@ -477,15 +709,28 @@ router.put(
   }
 );
 
-// DELETE /api/notes/:id - delete note
+// DELETE /api/notes/:id - delete note and all descendants
 router.delete('/:id', [param('id').isMongoId()], async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
   try {
-    const result = await Note.findOneAndDelete({ _id: req.params.id, userId: req.user._id });
-    if (!result) return res.status(404).json({ message: 'Note not found' });
-    res.status(204).send();
+    const note = await Note.findOne({ _id: req.params.id, userId: req.user._id })
+      .select('_id')
+      .lean();
+    if (!note) return res.status(404).json({ message: 'Note not found' });
+
+    const all = await Note.find({ userId: req.user._id }).select('_id parentId').lean();
+    const childrenByParent = buildChildrenMap(all);
+    const descendantIds = collectDescendantIds(note._id, childrenByParent);
+    const idsToDelete = [note._id, ...descendantIds];
+
+    const result = await Note.deleteMany({
+      _id: { $in: idsToDelete },
+      userId: req.user._id,
+    });
+
+    res.json({ deletedCount: result.deletedCount || idsToDelete.length });
   } catch (err) {
     sendServerError(res, err);
   }

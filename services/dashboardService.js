@@ -5,19 +5,50 @@ import PrayerEntry, { PRAYER_TYPES } from '../models/PrayerEntry.js';
 import Note from '../models/Note.js';
 import NoteCategory from '../models/NoteCategory.js';
 import Reference from '../models/Reference.js';
+import PomodoroSession from '../models/PomodoroSession.js';
+import JournalEntry from '../models/JournalEntry.js';
 import { getBudgetDashboardTotals } from '../utils/budgetTotals.js';
 import { getTodayTaskCounts } from '../utils/todayTasks.js';
 import {
+  addUtcCalendarDays,
   getDayEnd,
-  getDayStart,
   getDatesBetween,
   getMonthEnd,
   getMonthStart,
   getWeekStart,
   normalizeDate,
+  resolveClientToday,
+  toCalendarDateString,
   toDateKey,
 } from '../utils/dateUtils.js';
 import { buildEntriesByDate, computeCurrentStreak } from '../utils/streakUtils.js';
+
+async function getPomodoroSummary(userId, today) {
+  const start = normalizeDate(toCalendarDateString(today));
+  const endExclusive = addUtcCalendarDays(start, 1);
+  const sessions = await PomodoroSession.find({
+    userId,
+    completedAt: { $gte: start, $lt: endExclusive },
+  })
+    .select('durationMinutes')
+    .lean();
+
+  const todayCount = sessions.length;
+  const todayMinutes = sessions.reduce(
+    (sum, s) => sum + (Number(s.durationMinutes) || 0),
+    0
+  );
+  return { todayCount, todayMinutes };
+}
+
+async function getJournalSummary(userId, today) {
+  const start = normalizeDate(toCalendarDateString(today));
+  const entry = await JournalEntry.findOne({ userId, date: start })
+    .select('searchText')
+    .lean();
+  const writtenToday = Boolean(entry?.searchText && entry.searchText.trim());
+  return { writtenToday };
+}
 
 const HABIT_SUCCESS_THRESHOLD = 75;
 const TOTAL_DAILY_PRAYERS = 5;
@@ -25,12 +56,11 @@ const TOTAL_DAILY_PRAYERS = 5;
 const DASHBOARD_STREAK_LOOKBACK_DAYS = 90;
 
 function getStreakStartDate(today, weekStart, lookbackDays = DASHBOARD_STREAK_LOOKBACK_DAYS) {
-  const streakStart = getDayStart(today);
-  streakStart.setDate(streakStart.getDate() - lookbackDays);
+  const streakStart = addUtcCalendarDays(today, -lookbackDays);
   return streakStart < weekStart ? streakStart : weekStart;
 }
 
-async function getHabitsSummary(userId, weekStart, weekEnd, today) {
+async function getHabitsSummary(userId, weekStart, trendStart, trendEnd, today) {
   const habits = await Habit.find({ userId, isActive: true }).sort({ order: 1 }).lean();
   const activeCount = habits.length;
 
@@ -44,7 +74,7 @@ async function getHabitsSummary(userId, weekStart, weekEnd, today) {
   }
 
   const queryStart = getStreakStartDate(today, weekStart);
-  const endDateQuery = getDayEnd(weekEnd);
+  const endDateQuery = getDayEnd(today);
 
   const entries = await HabitEntry.find({
     userId,
@@ -57,8 +87,8 @@ async function getHabitsSummary(userId, weekStart, weekEnd, today) {
   const todayCompleted = entriesByDate.get(todayKey)?.size || 0;
   const todayPercentage = Math.round((todayCompleted / activeCount) * 100);
 
-  const weekDates = getDatesBetween(weekStart, weekEnd);
-  const weekTrend = weekDates.map((date) => {
+  const trendDates = getDatesBetween(trendStart, trendEnd);
+  const weekTrend = trendDates.map((date) => {
     const dateKey = toDateKey(date);
     const completedCount = entriesByDate.get(dateKey)?.size || 0;
     return {
@@ -77,9 +107,9 @@ async function getHabitsSummary(userId, weekStart, weekEnd, today) {
   return { activeCount, todayPercentage, currentStreak, weekTrend };
 }
 
-async function getPrayersSummary(userId, weekStart, weekEnd, today) {
+async function getPrayersSummary(userId, weekStart, trendStart, trendEnd, today) {
   const queryStart = getStreakStartDate(today, weekStart);
-  const endDateQuery = getDayEnd(weekEnd);
+  const endDateQuery = getDayEnd(today);
 
   const entries = await PrayerEntry.find({
     userId,
@@ -96,8 +126,8 @@ async function getPrayersSummary(userId, weekStart, weekEnd, today) {
     todayPrayers[prayerType] = todayPrayed.has(prayerType);
   }
 
-  const weekDates = getDatesBetween(weekStart, weekEnd);
-  const weekTrend = weekDates.map((date) => {
+  const trendDates = getDatesBetween(trendStart, trendEnd);
+  const weekTrend = trendDates.map((date) => {
     const prayed = entriesByDate.get(toDateKey(date))?.size || 0;
     return {
       date: normalizeDate(date),
@@ -109,6 +139,18 @@ async function getPrayersSummary(userId, weekStart, weekEnd, today) {
   const currentStreak = computeCurrentStreak(isSuccessDay, today);
 
   return { todayPrayers, currentStreak, weekTrend };
+}
+
+async function getTasksWeekTrend(userId, trendStart, trendEnd) {
+  const dates = getDatesBetween(trendStart, trendEnd);
+  const counts = await Promise.all(dates.map((date) => getTodayTaskCounts(userId, date)));
+  return dates.map((date, i) => {
+    const { todayCompleted, todayTotal } = counts[i];
+    return {
+      date: normalizeDate(date),
+      percentage: todayTotal > 0 ? Math.round((todayCompleted / todayTotal) * 100) : 0,
+    };
+  });
 }
 
 async function getNotesSummary(userId) {
@@ -147,21 +189,36 @@ async function getReferencesSummary(userId) {
   return { total, favorites, withProjects };
 }
 
-export async function getDashboardSummary(userId) {
-  const today = getDayStart();
+export async function getDashboardSummary(userId, clientDate) {
+  const today = resolveClientToday(clientDate);
   const weekStart = getWeekStart(today);
-  const weekEnd = getDayEnd(today);
+  const trendStart = addUtcCalendarDays(today, -6);
+  const trendEnd = today;
   const monthStart = getMonthStart(today);
   const monthEnd = getMonthEnd(today);
 
-  const [tasks, projectsCount, habits, prayers, budget, notes, references] = await Promise.all([
+  const [
+    tasks,
+    projectsCount,
+    habits,
+    prayers,
+    budget,
+    notes,
+    references,
+    weekTrend,
+    pomodoro,
+    journal,
+  ] = await Promise.all([
     getTodayTaskCounts(userId, today),
     Project.countDocuments({ userId, archived: false, parentId: null }),
-    getHabitsSummary(userId, weekStart, weekEnd, today),
-    getPrayersSummary(userId, weekStart, weekEnd, today),
+    getHabitsSummary(userId, weekStart, trendStart, trendEnd, today),
+    getPrayersSummary(userId, weekStart, trendStart, trendEnd, today),
     getBudgetDashboardTotals(userId, monthStart, monthEnd),
     getNotesSummary(userId),
     getReferencesSummary(userId),
+    getTasksWeekTrend(userId, trendStart, trendEnd),
+    getPomodoroSummary(userId, today),
+    getJournalSummary(userId, today),
   ]);
 
   return {
@@ -169,11 +226,14 @@ export async function getDashboardSummary(userId) {
       todayCompleted: tasks.todayCompleted,
       todayTotal: tasks.todayTotal,
       projectsCount,
+      weekTrend,
     },
     habits,
     prayers,
     budget,
     notes,
     references,
+    pomodoro,
+    journal,
   };
 }

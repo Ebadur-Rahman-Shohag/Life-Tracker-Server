@@ -13,7 +13,10 @@ const noteCategorySchema = new mongoose.Schema(
 );
 
 noteCategorySchema.index({ userId: 1, isActive: 1 });
-// Unique index to prevent duplicate category names per user
-noteCategorySchema.index({ userId: 1, name: 1 }, { unique: true });
+// Unique among active categories only (soft-deleted names can be reused / reactivated)
+noteCategorySchema.index(
+  { userId: 1, name: 1 },
+  { unique: true, partialFilterExpression: { isActive: true }, name: 'userId_1_name_1_active' }
+);
 
 export default mongoose.model('NoteCategory', noteCategorySchema);

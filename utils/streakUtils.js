@@ -1,14 +1,15 @@
-import { getDayStart, toDateKey } from './dateUtils.js';
+import { addUtcCalendarDays, normalizeDate, toCalendarDateString, toDateKey } from './dateUtils.js';
 
 const STREAK_LOOKBACK_DAYS = 400;
 
 /**
  * Count consecutive success days backward from today (inclusive).
+ * `today` should be a UTC-midnight calendar day (e.g. from resolveClientToday).
  * @param {(date: Date) => boolean} isSuccessDay
  */
 export function computeCurrentStreak(isSuccessDay, today = new Date(), maxDays = STREAK_LOOKBACK_DAYS) {
   let currentStreak = 0;
-  const checkDate = getDayStart(today);
+  let checkDate = normalizeDate(toCalendarDateString(today));
 
   for (let i = 0; i < maxDays; i++) {
     if (isSuccessDay(checkDate)) {
@@ -16,7 +17,7 @@ export function computeCurrentStreak(isSuccessDay, today = new Date(), maxDays =
     } else {
       break;
     }
-    checkDate.setDate(checkDate.getDate() - 1);
+    checkDate = addUtcCalendarDays(checkDate, -1);
   }
 
   return currentStreak;

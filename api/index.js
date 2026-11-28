@@ -17,6 +17,9 @@ import budgetRoutes from '../routes/budget.js';
 import noteRoutes from '../routes/notes.js';
 import referenceRoutes from '../routes/references.js';
 import dashboardRoutes from '../routes/dashboard.js';
+import pomodoroRoutes from '../routes/pomodoro.js';
+import journalRoutes from '../routes/journal.js';
+import insightsRoutes from '../routes/insights.js';
 
 assertProductionJwtConfig();
 
@@ -94,6 +97,9 @@ app.use('/api/budget', budgetRoutes);
 app.use('/api/notes', noteRoutes);
 app.use('/api/references', referenceRoutes);
 app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/pomodoro', pomodoroRoutes);
+app.use('/api/journal', journalRoutes);
+app.use('/api/insights', insightsRoutes);
 
 app.get('/api/health', (_, res) => res.json({ ok: true }));
 
@@ -113,6 +119,9 @@ app.get('/', (_, res) => {
       notes: '/api/notes',
       references: '/api/references',
       dashboard: '/api/dashboard',
+      pomodoro: '/api/pomodoro',
+      journal: '/api/journal',
+      insights: '/api/insights',
       health: '/api/health',
     },
   });

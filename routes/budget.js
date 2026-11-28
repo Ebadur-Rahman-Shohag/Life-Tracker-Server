@@ -4,11 +4,53 @@ import { body, query, validationResult } from 'express-validator';
 import { protect } from '../middleware/auth.js';
 import BudgetCategory from '../models/BudgetCategory.js';
 import Transaction from '../models/Transaction.js';
+import Project from '../models/Project.js';
 import { sendServerError } from '../utils/apiResponse.js';
 import { seedDefaultBudgetCategories } from '../utils/seedBudgetCategories.js';
+import { escapeRegexString } from '../utils/regex.js';
+import {
+  resolveClientToday,
+  toCalendarDateString,
+  normalizeDate as normalizeUtcDate,
+} from '../utils/dateUtils.js';
+import {
+  materializeRecurringTransactions,
+  parseRecurringInput,
+} from '../utils/recurringBudget.js';
 
 const router = express.Router();
 router.use(protect);
+
+const CATEGORY_NAME_MAX = 60;
+const CATEGORY_ICON_MAX = 16;
+const DESCRIPTION_MAX = 500;
+
+function articleForType(type) {
+  return type === 'income' ? 'An' : 'An';
+}
+
+function categoryDuplicateMessage(type, name) {
+  return `${articleForType(type)} ${type} category with the name "${name}" already exists`;
+}
+
+/** Case-insensitive exact name match for active categories of a type. */
+function categoryNameFilter(userId, type, name, excludeId = null) {
+  const filter = {
+    userId,
+    type,
+    isActive: true,
+    name: { $regex: `^${escapeRegexString(name)}$`, $options: 'i' },
+  };
+  if (excludeId) filter._id = { $ne: excludeId };
+  return filter;
+}
+
+function normalizeBudgetLimit(value, type) {
+  if (type !== 'expense') return null;
+  if (value === undefined) return undefined;
+  if (value === null || value === '' || Number(value) <= 0) return null;
+  return Number(value);
+}
 
 // Helper to normalize date to start of day (UTC)
 function normalizeDate(date) {
@@ -24,14 +66,16 @@ function getPeriodDates(period) {
   let startDate, endDate;
 
   switch (period) {
-    case 'week':
+    case 'week': {
       const dayOfWeek = today.getDay();
+      const daysFromMonday = (dayOfWeek + 6) % 7;
       startDate = new Date(today);
-      startDate.setDate(today.getDate() - dayOfWeek);
+      startDate.setDate(today.getDate() - daysFromMonday);
       endDate = new Date(startDate);
       endDate.setDate(startDate.getDate() + 6);
       endDate.setHours(23, 59, 59, 999);
       break;
+    }
     case 'month':
       startDate = new Date(today.getFullYear(), today.getMonth(), 1);
       endDate = new Date(today.getFullYear(), today.getMonth() + 1, 0);
@@ -80,11 +124,16 @@ router.get('/categories', async (req, res) => {
 router.post(
   '/categories',
   [
-    body('name').trim().notEmpty().withMessage('Name is required'),
+    body('name')
+      .trim()
+      .notEmpty()
+      .withMessage('Name is required')
+      .isLength({ max: CATEGORY_NAME_MAX })
+      .withMessage(`Name must be at most ${CATEGORY_NAME_MAX} characters`),
     body('type').isIn(['expense', 'income']).withMessage('Type must be expense or income'),
-    body('icon').optional().trim(),
+    body('icon').optional().trim().isLength({ max: CATEGORY_ICON_MAX }),
     body('color').optional().trim(),
-    body('budgetLimit').optional().isFloat({ min: 0 }),
+    body('budgetLimit').optional({ values: 'null' }).isFloat({ min: 0 }),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -93,34 +142,51 @@ router.post(
     try {
       const { name, type, icon, color, budgetLimit } = req.body;
       const trimmedName = name.trim();
+      const nextIcon = icon || '';
+      const nextColor = color || '#10b981';
+      const nextBudgetLimit = normalizeBudgetLimit(budgetLimit, type) ?? null;
 
-      // Check if category with same name and type already exists for this user
-      const existing = await BudgetCategory.findOne({
+      const activeExisting = await BudgetCategory.findOne(
+        categoryNameFilter(req.user._id, type, trimmedName)
+      );
+
+      if (activeExisting) {
+        return res.status(400).json({
+          message: categoryDuplicateMessage(type, trimmedName),
+        });
+      }
+
+      // Reactivate soft-deleted category with the same name (case-insensitive)
+      const inactiveExisting = await BudgetCategory.findOne({
         userId: req.user._id,
-        name: trimmedName,
         type,
+        isActive: false,
+        name: { $regex: `^${escapeRegexString(trimmedName)}$`, $options: 'i' },
       });
 
-      if (existing) {
-        return res.status(400).json({ 
-          message: `A ${type} category with the name "${trimmedName}" already exists` 
-        });
+      if (inactiveExisting) {
+        inactiveExisting.isActive = true;
+        inactiveExisting.name = trimmedName;
+        inactiveExisting.icon = nextIcon;
+        inactiveExisting.color = nextColor;
+        inactiveExisting.budgetLimit = nextBudgetLimit;
+        await inactiveExisting.save();
+        return res.status(200).json(inactiveExisting);
       }
 
       const category = await BudgetCategory.create({
         userId: req.user._id,
         name: trimmedName,
         type,
-        icon: icon || '',
-        color: color || '#10b981',
-        budgetLimit: type === 'expense' ? budgetLimit || null : null,
+        icon: nextIcon,
+        color: nextColor,
+        budgetLimit: nextBudgetLimit,
       });
       res.status(201).json(category);
     } catch (err) {
-      // Handle unique index violation
       if (err.code === 11000) {
-        return res.status(400).json({ 
-          message: 'A category with this name and type already exists' 
+        return res.status(400).json({
+          message: categoryDuplicateMessage(req.body.type || 'expense', (req.body.name || '').trim()),
         });
       }
       sendServerError(res, err);
@@ -132,28 +198,57 @@ router.post(
 router.put(
   '/categories/:id',
   [
-    body('name').optional().trim().notEmpty(),
-    body('icon').optional().trim(),
+    body('name')
+      .optional()
+      .trim()
+      .notEmpty()
+      .isLength({ max: CATEGORY_NAME_MAX })
+      .withMessage(`Name must be at most ${CATEGORY_NAME_MAX} characters`),
+    body('icon').optional().trim().isLength({ max: CATEGORY_ICON_MAX }),
     body('color').optional().trim(),
-    body('budgetLimit').optional().isFloat({ min: 0 }),
+    body('budgetLimit').optional({ values: 'null' }).custom((value) => {
+      if (value === null || value === '') return true;
+      const n = Number(value);
+      if (Number.isNaN(n) || n < 0) throw new Error('budgetLimit must be a non-negative number');
+      return true;
+    }),
     body('isActive').optional().isBoolean(),
   ],
   async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
     try {
       const category = await BudgetCategory.findOne({ _id: req.params.id, userId: req.user._id });
       if (!category) return res.status(404).json({ message: 'Category not found' });
 
-      if (req.body.name !== undefined) category.name = req.body.name.trim();
+      if (req.body.name !== undefined) {
+        const trimmedName = req.body.name.trim();
+        const nameConflict = await BudgetCategory.findOne(
+          categoryNameFilter(req.user._id, category.type, trimmedName, req.params.id)
+        );
+        if (nameConflict) {
+          return res.status(400).json({
+            message: categoryDuplicateMessage(category.type, trimmedName),
+          });
+        }
+        category.name = trimmedName;
+      }
       if (req.body.icon !== undefined) category.icon = req.body.icon;
       if (req.body.color !== undefined) category.color = req.body.color;
       if (req.body.budgetLimit !== undefined) {
-        category.budgetLimit = category.type === 'expense' ? req.body.budgetLimit : null;
+        category.budgetLimit = normalizeBudgetLimit(req.body.budgetLimit, category.type);
       }
       if (req.body.isActive !== undefined) category.isActive = req.body.isActive;
 
       await category.save();
       res.json(category);
     } catch (err) {
+      if (err.code === 11000) {
+        return res.status(400).json({
+          message: categoryDuplicateMessage('expense', (req.body.name || '').trim() || 'this name'),
+        });
+      }
       sendServerError(res, err);
     }
   }
@@ -183,6 +278,7 @@ router.get(
   [
     query('type').optional().isIn(['expense', 'income']),
     query('categoryId').optional().isMongoId(),
+    query('projectId').optional().isMongoId(),
     query('from').optional().isISO8601(),
     query('to').optional().isISO8601(),
     query('limit').optional().isInt({ min: 1, max: 1000 }),
@@ -193,10 +289,21 @@ router.get(
     if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
     try {
+      // Materialize only through today (never into the future), even if the
+      // requested range extends past today.
+      const today = resolveClientToday(req.query.date);
+      let throughDate = today;
+      if (req.query.to) {
+        const toDay = normalizeUtcDate(req.query.to);
+        if (toDay < throughDate) throughDate = toDay;
+      }
+      await materializeRecurringTransactions(req.user._id, { throughDate });
+
       const filter = { userId: req.user._id };
       
       if (req.query.type) filter.type = req.query.type;
       if (req.query.categoryId) filter.categoryId = req.query.categoryId;
+      if (req.query.projectId) filter.projectId = req.query.projectId;
       
       if (req.query.from || req.query.to) {
         filter.date = {};
@@ -216,6 +323,7 @@ router.get(
 
       const transactions = await Transaction.find(filter)
         .populate('categoryId', 'name icon color type')
+        .populate('projectId', 'name')
         .sort({ date: -1, createdAt: -1 })
         .limit(limit)
         .skip(skip)
@@ -235,9 +343,23 @@ router.post(
     body('date').isISO8601().withMessage('Valid date is required'),
     body('type').isIn(['expense', 'income']).withMessage('Type must be expense or income'),
     body('categoryId').isMongoId().withMessage('Valid categoryId is required'),
-    body('amount').isFloat({ min: 0 }).withMessage('Amount must be a positive number'),
-    body('description').optional().trim(),
+    body('amount')
+      .isFloat({ gt: 0 })
+      .withMessage('Amount must be greater than 0.'),
+    body('description')
+      .optional()
+      .trim()
+      .isLength({ max: DESCRIPTION_MAX })
+      .withMessage(`Description must be at most ${DESCRIPTION_MAX} characters`),
     body('notes').optional().trim(),
+    body('recurring').optional(),
+    body('projectId').optional({ nullable: true }).custom((value) => {
+      if (value === null || value === '' || value === undefined) return true;
+      if (!mongoose.Types.ObjectId.isValid(value)) {
+        throw new Error('Valid projectId is required');
+      }
+      return true;
+    }),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -255,6 +377,20 @@ router.post(
         return res.status(400).json({ message: 'Category type does not match transaction type' });
       }
 
+      let projectId = null;
+      if (req.body.projectId) {
+        const project = await Project.findOne({ _id: req.body.projectId, userId: req.user._id }).lean();
+        if (!project) {
+          return res.status(404).json({ message: 'Project not found' });
+        }
+        projectId = project._id;
+      }
+
+      const parsedRecurring = parseRecurringInput(req.body.recurring, date);
+      if (parsedRecurring?.error) {
+        return res.status(400).json({ message: parsedRecurring.error });
+      }
+
       const transaction = await Transaction.create({
         userId: req.user._id,
         date: normalizeDate(date),
@@ -263,10 +399,20 @@ router.post(
         amount: parseFloat(amount),
         description: description || '',
         notes: notes || '',
+        recurring: parsedRecurring?.recurring || { frequency: null, endDate: null },
+        recurringSeriesId: null,
+        projectId,
       });
+
+      if (parsedRecurring?.recurring?.frequency) {
+        await materializeRecurringTransactions(req.user._id, {
+          throughDate: resolveClientToday(req.query.date),
+        });
+      }
 
       const populated = await Transaction.findById(transaction._id)
         .populate('categoryId', 'name icon color type')
+        .populate('projectId', 'name')
         .lean();
 
       res.status(201).json(populated);
@@ -282,14 +428,31 @@ router.put(
   [
     body('date').optional().isISO8601(),
     body('categoryId').optional().isMongoId(),
-    body('amount').optional().isFloat({ min: 0 }),
-    body('description').optional().trim(),
+    body('amount').optional().isFloat({ gt: 0 }).withMessage('Amount must be greater than 0.'),
+    body('description')
+      .optional()
+      .trim()
+      .isLength({ max: DESCRIPTION_MAX })
+      .withMessage(`Description must be at most ${DESCRIPTION_MAX} characters`),
     body('notes').optional().trim(),
+    body('recurring').optional(),
+    body('projectId').optional({ nullable: true }).custom((value) => {
+      if (value === null || value === '' || value === undefined) return true;
+      if (!mongoose.Types.ObjectId.isValid(value)) {
+        throw new Error('Valid projectId is required');
+      }
+      return true;
+    }),
   ],
   async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
     try {
       const transaction = await Transaction.findOne({ _id: req.params.id, userId: req.user._id });
       if (!transaction) return res.status(404).json({ message: 'Transaction not found' });
+
+      const isGeneratedChild = Boolean(transaction.recurringSeriesId);
 
       if (req.body.date !== undefined) transaction.date = normalizeDate(req.body.date);
       if (req.body.amount !== undefined) transaction.amount = parseFloat(req.body.amount);
@@ -307,10 +470,51 @@ router.put(
         transaction.categoryId = req.body.categoryId;
       }
 
+      if (req.body.projectId !== undefined) {
+        if (req.body.projectId === null || req.body.projectId === '') {
+          transaction.projectId = null;
+        } else {
+          const project = await Project.findOne({
+            _id: req.body.projectId,
+            userId: req.user._id,
+          }).lean();
+          if (!project) {
+            return res.status(404).json({ message: 'Project not found' });
+          }
+          transaction.projectId = project._id;
+        }
+      }
+
+      if (req.body.recurring !== undefined) {
+        if (isGeneratedChild) {
+          return res.status(400).json({
+            message: 'Cannot change recurrence on an auto-generated occurrence',
+          });
+        }
+        const parsedRecurring = parseRecurringInput(
+          req.body.recurring,
+          toCalendarDateString(transaction.date)
+        );
+        if (parsedRecurring?.error) {
+          return res.status(400).json({ message: parsedRecurring.error });
+        }
+        if (parsedRecurring?.recurring) {
+          transaction.recurring = parsedRecurring.recurring;
+          transaction.markModified('recurring');
+        }
+      }
+
       await transaction.save();
+
+      if (!isGeneratedChild && transaction.recurring?.frequency) {
+        await materializeRecurringTransactions(req.user._id, {
+          throughDate: resolveClientToday(req.query.date),
+        });
+      }
 
       const populated = await Transaction.findById(transaction._id)
         .populate('categoryId', 'name icon color type')
+        .populate('projectId', 'name')
         .lean();
 
       res.json(populated);
@@ -320,7 +524,8 @@ router.put(
   }
 );
 
-// DELETE /api/budget/transactions/:id - Delete transaction
+// DELETE /api/budget/transactions/:id - Delete a single occurrence (or series root).
+// Deleting a root stops future materialization; existing children remain as standalone rows.
 router.delete('/transactions/:id', async (req, res) => {
   try {
     const transaction = await Transaction.findOne({ _id: req.params.id, userId: req.user._id });
@@ -360,6 +565,12 @@ router.get(
         startDate = dates.startDate;
         endDate = dates.endDate;
       }
+
+      const today = resolveClientToday(req.query.date);
+      let throughDate = today;
+      const endDay = normalizeUtcDate(toCalendarDateString(endDate));
+      if (endDay < throughDate) throughDate = endDay;
+      await materializeRecurringTransactions(req.user._id, { throughDate });
 
       const userId = new mongoose.Types.ObjectId(req.user._id);
       const categoryCollection = BudgetCategory.collection.name;

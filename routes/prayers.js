@@ -3,6 +3,13 @@ import { body, query, validationResult } from 'express-validator';
 import { protect } from '../middleware/auth.js';
 import PrayerEntry, { PRAYER_TYPES } from '../models/PrayerEntry.js';
 import { sendServerError } from '../utils/apiResponse.js';
+import {
+  addUtcCalendarDays,
+  getDatesBetween,
+  normalizeDate,
+  resolveClientToday,
+  toDateKey,
+} from '../utils/dateUtils.js';
 
 const router = express.Router();
 router.use(protect);
@@ -16,23 +23,6 @@ router.use((req, res, next) => {
   }
   next();
 });
-
-// Helper to normalize date to start of day (UTC)
-function normalizeDate(date) {
-  const d = new Date(date);
-  // Use UTC methods to avoid timezone issues
-  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0));
-}
-
-function getDatesBetween(startDate, endDate) {
-  const dates = [];
-  const current = new Date(startDate);
-  while (current <= endDate) {
-    dates.push(new Date(current));
-    current.setDate(current.getDate() + 1);
-  }
-  return dates;
-}
 
 // GET /api/prayers/entries - Get prayer entries for date range
 router.get(
@@ -63,44 +53,55 @@ router.get(
   }
 );
 
-// POST /api/prayers/toggle - Toggle prayer for a date
+// POST /api/prayers/toggle - Set prayer prayed state for a date (idempotent)
 router.post(
   '/toggle',
   [
     body('prayerType').isIn(PRAYER_TYPES).withMessage('Valid prayerType is required'),
     body('date').isISO8601().withMessage('Valid date is required'),
+    body('prayed').isBoolean().withMessage('prayed must be a boolean'),
   ],
   async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
     try {
-      const { prayerType, date } = req.body;
+      const { prayerType, date, prayed } = req.body;
       const normalizedDate = normalizeDate(date);
 
-      const existing = await PrayerEntry.findOne({
-        userId: req.user._id,
-        date: normalizedDate,
-        prayerType,
-      });
-
-      if (existing) {
-        if (existing.prayed) {
-          await PrayerEntry.findByIdAndDelete(existing._id);
-          res.json({ prayed: false, prayerType, date: normalizedDate });
-        } else {
-          existing.prayed = true;
-          await existing.save();
-          res.json({ prayed: true, prayerType, date: normalizedDate, entry: existing });
+      if (prayed) {
+        try {
+          const entry = await PrayerEntry.findOneAndUpdate(
+            { userId: req.user._id, date: normalizedDate, prayerType },
+            {
+              $set: { prayed: true },
+              $setOnInsert: {
+                userId: req.user._id,
+                date: normalizedDate,
+                prayerType,
+              },
+            },
+            { upsert: true, new: true }
+          );
+          res.json({ prayed: true, prayerType, date: normalizedDate, entry });
+        } catch (err) {
+          if (err?.code === 11000) {
+            const entry = await PrayerEntry.findOneAndUpdate(
+              { userId: req.user._id, date: normalizedDate, prayerType },
+              { $set: { prayed: true } },
+              { new: true }
+            );
+            return res.json({ prayed: true, prayerType, date: normalizedDate, entry });
+          }
+          throw err;
         }
       } else {
-        const entry = await PrayerEntry.create({
+        await PrayerEntry.deleteOne({
           userId: req.user._id,
           date: normalizedDate,
           prayerType,
-          prayed: true,
         });
-        res.json({ prayed: true, prayerType, date: normalizedDate, entry });
+        res.json({ prayed: false, prayerType, date: normalizedDate });
       }
     } catch (err) {
       sendServerError(res, err);
@@ -133,7 +134,7 @@ router.get(
 
       const entriesByDate = new Map();
       entries.forEach((e) => {
-        const dateKey = normalizeDate(e.date).toISOString();
+        const dateKey = toDateKey(e.date);
         if (!entriesByDate.has(dateKey)) {
           entriesByDate.set(dateKey, new Set());
         }
@@ -142,7 +143,7 @@ router.get(
 
       const dates = getDatesBetween(startDate, endDate);
       const days = dates.map((date) => {
-        const dateKey = normalizeDate(date).toISOString();
+        const dateKey = toDateKey(date);
         const prayed = entriesByDate.get(dateKey) || new Set();
         const prayerStatuses = {};
         PRAYER_TYPES.forEach((p) => {
@@ -170,9 +171,8 @@ router.get(
 // GET /api/prayers/stats/streak - Get streak info
 router.get('/stats/streak', async (req, res) => {
   try {
-    const startDate = new Date();
-    startDate.setDate(startDate.getDate() - 400);
-    startDate.setHours(0, 0, 0, 0);
+    const today = resolveClientToday(req.query.date);
+    const startDate = addUtcCalendarDays(today, -400);
 
     const entries = await PrayerEntry.find({
       userId: req.user._id,
@@ -182,7 +182,7 @@ router.get('/stats/streak', async (req, res) => {
 
     const entriesByDate = new Map();
     entries.forEach((e) => {
-      const dateKey = normalizeDate(e.date).toISOString();
+      const dateKey = toDateKey(e.date);
       if (!entriesByDate.has(dateKey)) {
         entriesByDate.set(dateKey, new Set());
       }
@@ -193,14 +193,11 @@ router.get('/stats/streak', async (req, res) => {
     let longestStreak = 0;
     let tempStreak = 0;
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    const checkDate = new Date(today);
+    let checkDate = new Date(today);
     let streakBroken = false;
 
     for (let i = 0; i < 400; i++) {
-      const dateKey = normalizeDate(checkDate).toISOString();
+      const dateKey = toDateKey(checkDate);
       const prayed = entriesByDate.get(dateKey)?.size || 0;
       const isSuccess = prayed === 5;
 
@@ -217,7 +214,7 @@ router.get('/stats/streak', async (req, res) => {
         tempStreak = 0;
       }
 
-      checkDate.setDate(checkDate.getDate() - 1);
+      checkDate = addUtcCalendarDays(checkDate, -1);
     }
 
     if (tempStreak > longestStreak) {
@@ -246,26 +243,22 @@ router.get(
 
     try {
       const year = parseInt(req.query.year);
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
+      const today = resolveClientToday(req.query.date);
 
-      const yearStart = new Date(year, 0, 1);
-      const yearEnd = new Date(year, 11, 31);
+      const yearStart = new Date(Date.UTC(year, 0, 1));
+      const yearEnd = new Date(Date.UTC(year, 11, 31));
       const effectiveYearEnd = yearEnd > today ? today : yearEnd;
 
       const entriesByDate = new Map();
       if (yearStart <= today) {
-        const effectiveEndQuery = new Date(effectiveYearEnd);
-        effectiveEndQuery.setHours(23, 59, 59, 999);
-
         const entries = await PrayerEntry.find({
           userId: req.user._id,
-          date: { $gte: yearStart, $lte: effectiveEndQuery },
+          date: { $gte: yearStart, $lte: effectiveYearEnd },
           prayed: true,
         }).lean();
 
         entries.forEach((e) => {
-          const dateKey = normalizeDate(e.date).toISOString();
+          const dateKey = toDateKey(e.date);
           if (!entriesByDate.has(dateKey)) {
             entriesByDate.set(dateKey, new Set());
           }
@@ -275,8 +268,8 @@ router.get(
 
       const months = [];
       for (let month = 0; month < 12; month++) {
-        const startDate = new Date(year, month, 1);
-        const endDate = new Date(year, month + 1, 0);
+        const startDate = new Date(Date.UTC(year, month, 1));
+        const endDate = new Date(Date.UTC(year, month + 1, 0));
         const effectiveEndDate = endDate > today ? today : endDate;
 
         if (startDate > today) {
@@ -288,7 +281,7 @@ router.get(
         const dates = getDatesBetween(startDate, effectiveEndDate);
 
         dates.forEach((date) => {
-          const dateKey = normalizeDate(date).toISOString();
+          const dateKey = toDateKey(date);
           const prayed = entriesByDate.get(dateKey)?.size || 0;
           if (prayed === 5) successDays++;
         });

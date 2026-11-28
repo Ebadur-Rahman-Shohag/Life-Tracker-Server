@@ -1,10 +1,33 @@
 import express from 'express';
+import mongoose from 'mongoose';
 import { body, query, validationResult } from 'express-validator';
 import { protect } from '../middleware/auth.js';
 import Habit from '../models/Habit.js';
 import HabitEntry from '../models/HabitEntry.js';
 import Streak from '../models/Streak.js';
+import Note from '../models/Note.js';
 import { sendServerError } from '../utils/apiResponse.js';
+import { escapeRegexString } from '../utils/regex.js';
+import {
+  addUtcCalendarDays,
+  getDatesBetween,
+  normalizeDate,
+  resolveClientToday,
+  toDateKey,
+} from '../utils/dateUtils.js';
+
+const HABIT_NAME_MAX = 60;
+const HABIT_ICON_MAX = 16;
+
+function habitNameFilter(userId, name, excludeId = null) {
+  const filter = {
+    userId,
+    isActive: true,
+    name: { $regex: `^${escapeRegexString(name)}$`, $options: 'i' },
+  };
+  if (excludeId) filter._id = { $ne: excludeId };
+  return filter;
+}
 
 const router = express.Router();
 router.use(protect);
@@ -18,24 +41,6 @@ router.use((req, res, next) => {
   }
   next();
 });
-
-// Helper to normalize date to start of day (UTC)
-function normalizeDate(date) {
-  const d = new Date(date);
-  // Use UTC methods to avoid timezone issues
-  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0));
-}
-
-// Helper to get all dates between two dates
-function getDatesBetween(startDate, endDate) {
-  const dates = [];
-  const current = new Date(startDate);
-  while (current <= endDate) {
-    dates.push(new Date(current));
-    current.setDate(current.getDate() + 1);
-  }
-  return dates;
-}
 
 // ============ HABITS CRUD ============
 
@@ -57,9 +62,21 @@ router.get('/', async (req, res) => {
 router.post(
   '/',
   [
-    body('name').trim().notEmpty().withMessage('Name is required'),
-    body('icon').optional().trim(),
+    body('name')
+      .trim()
+      .notEmpty()
+      .withMessage('Name is required')
+      .isLength({ max: HABIT_NAME_MAX })
+      .withMessage(`Name must be at most ${HABIT_NAME_MAX} characters`),
+    body('icon').optional().trim().isLength({ max: HABIT_ICON_MAX }),
     body('order').optional().isInt(),
+    body('linkedNoteId').optional({ nullable: true }).custom((value) => {
+      if (value === null || value === '' || value === undefined) return true;
+      if (!mongoose.Types.ObjectId.isValid(value)) {
+        throw new Error('Valid linkedNoteId is required');
+      }
+      return true;
+    }),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -67,7 +84,13 @@ router.post(
 
     try {
       const { name, icon, order } = req.body;
-      
+      const trimmedName = name.trim();
+
+      const existing = await Habit.findOne(habitNameFilter(req.user._id, trimmedName));
+      if (existing) {
+        return res.status(400).json({ message: `A habit named "${trimmedName}" already exists` });
+      }
+
       // Get max order if not provided
       let habitOrder = order;
       if (habitOrder === undefined) {
@@ -75,11 +98,24 @@ router.post(
         habitOrder = maxOrderHabit ? maxOrderHabit.order + 1 : 0;
       }
 
+      let linkedNoteId = null;
+      if (req.body.linkedNoteId) {
+        const note = await Note.findOne({
+          _id: req.body.linkedNoteId,
+          userId: req.user._id,
+        }).lean();
+        if (!note) {
+          return res.status(404).json({ message: 'Note not found' });
+        }
+        linkedNoteId = note._id;
+      }
+
       const habit = await Habit.create({
         userId: req.user._id,
-        name: name.trim(),
+        name: trimmedName,
         icon: icon || '✓',
         order: habitOrder,
+        linkedNoteId,
       });
       res.status(201).json(habit);
     } catch (err) {
@@ -115,10 +151,22 @@ router.put('/reorder', async (req, res) => {
 router.put(
   '/:id',
   [
-    body('name').optional().trim().notEmpty(),
-    body('icon').optional().trim(),
+    body('name')
+      .optional()
+      .trim()
+      .notEmpty()
+      .isLength({ max: HABIT_NAME_MAX })
+      .withMessage(`Name must be at most ${HABIT_NAME_MAX} characters`),
+    body('icon').optional().trim().isLength({ max: HABIT_ICON_MAX }),
     body('order').optional().isInt(),
     body('isActive').optional().isBoolean(),
+    body('linkedNoteId').optional({ nullable: true }).custom((value) => {
+      if (value === null || value === '' || value === undefined) return true;
+      if (!mongoose.Types.ObjectId.isValid(value)) {
+        throw new Error('Valid linkedNoteId is required');
+      }
+      return true;
+    }),
   ],
   async (req, res) => {
     const errors = validationResult(req);
@@ -128,10 +176,31 @@ router.put(
       const habit = await Habit.findOne({ _id: req.params.id, userId: req.user._id });
       if (!habit) return res.status(404).json({ message: 'Habit not found' });
 
-      if (req.body.name !== undefined) habit.name = req.body.name;
+      if (req.body.name !== undefined) {
+        const trimmedName = String(req.body.name).trim();
+        const clash = await Habit.findOne(habitNameFilter(req.user._id, trimmedName, req.params.id));
+        if (clash) {
+          return res.status(400).json({ message: `A habit named "${trimmedName}" already exists` });
+        }
+        habit.name = trimmedName;
+      }
       if (req.body.icon !== undefined) habit.icon = req.body.icon;
       if (req.body.order !== undefined) habit.order = req.body.order;
       if (req.body.isActive !== undefined) habit.isActive = req.body.isActive;
+      if (req.body.linkedNoteId !== undefined) {
+        if (req.body.linkedNoteId === null || req.body.linkedNoteId === '') {
+          habit.linkedNoteId = null;
+        } else {
+          const note = await Note.findOne({
+            _id: req.body.linkedNoteId,
+            userId: req.user._id,
+          }).lean();
+          if (!note) {
+            return res.status(404).json({ message: 'Note not found' });
+          }
+          habit.linkedNoteId = note._id;
+        }
+      }
 
       await habit.save();
       res.json(habit);
@@ -187,45 +256,60 @@ router.get(
   }
 );
 
-// POST /api/habits/entries/toggle - Toggle habit entry for a date
+// POST /api/habits/entries/toggle - Set habit entry completed state for a date (idempotent)
 router.post(
   '/entries/toggle',
   [
     body('habitId').isMongoId().withMessage('Valid habitId is required'),
     body('date').isISO8601().withMessage('Valid date is required'),
+    body('completed').isBoolean().withMessage('completed must be a boolean'),
   ],
   async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
     try {
-      const { habitId, date } = req.body;
+      const { habitId, date, completed } = req.body;
       const normalizedDate = normalizeDate(date);
 
       // Verify habit belongs to user
       const habit = await Habit.findOne({ _id: habitId, userId: req.user._id });
       if (!habit) return res.status(404).json({ message: 'Habit not found' });
 
-      // Check if entry exists
-      const existingEntry = await HabitEntry.findOne({
-        userId: req.user._id,
-        habitId,
-        date: normalizedDate,
-      });
-
-      if (existingEntry) {
-        // Delete entry (toggle off)
-        await HabitEntry.findByIdAndDelete(existingEntry._id);
-        res.json({ completed: false, habitId, date: normalizedDate });
+      if (completed) {
+        try {
+          const entry = await HabitEntry.findOneAndUpdate(
+            { userId: req.user._id, habitId, date: normalizedDate },
+            {
+              $setOnInsert: {
+                userId: req.user._id,
+                habitId,
+                date: normalizedDate,
+                completed: true,
+              },
+            },
+            { upsert: true, new: true }
+          );
+          res.json({ completed: true, habitId, date: normalizedDate, entry });
+        } catch (err) {
+          // Unique index race: treat duplicate as success
+          if (err?.code === 11000) {
+            const entry = await HabitEntry.findOne({
+              userId: req.user._id,
+              habitId,
+              date: normalizedDate,
+            });
+            return res.json({ completed: true, habitId, date: normalizedDate, entry });
+          }
+          throw err;
+        }
       } else {
-        // Create entry (toggle on)
-        const entry = await HabitEntry.create({
+        await HabitEntry.deleteOne({
           userId: req.user._id,
           habitId,
           date: normalizedDate,
-          completed: true,
         });
-        res.json({ completed: true, habitId, date: normalizedDate, entry });
+        res.json({ completed: false, habitId, date: normalizedDate });
       }
     } catch (err) {
       sendServerError(res, err);
@@ -270,7 +354,7 @@ router.get(
       // Build entry lookup map
       const entryMap = new Map();
       entries.forEach((e) => {
-        const key = `${e.habitId.toString()}_${normalizeDate(e.date).toISOString()}`;
+        const key = `${e.habitId.toString()}_${toDateKey(e.date)}`;
         entryMap.set(key, e);
       });
 
@@ -326,18 +410,14 @@ router.get(
       }
 
       const months = [];
+      const today = resolveClientToday(req.query.date);
 
       for (let month = 0; month < 12; month++) {
-        const startDate = new Date(year, month, 1);
-        const endDate = new Date(year, month + 1, 0); // Last day of month
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-
-        // Don't count future days
+        const startDate = new Date(Date.UTC(year, month, 1));
+        const endDate = new Date(Date.UTC(year, month + 1, 0)); // Last day of month (UTC)
         const effectiveEndDate = endDate > today ? today : endDate;
-        
+
         if (startDate > today) {
-          // Future month
           months.push({ month: month + 1, successDays: 0, totalDays: 0, percentage: 0 });
           continue;
         }
@@ -347,22 +427,20 @@ router.get(
           date: { $gte: startDate, $lte: effectiveEndDate },
         }).lean();
 
-        // Group entries by date
         const entriesByDate = new Map();
         entries.forEach((e) => {
-          const dateKey = normalizeDate(e.date).toISOString();
+          const dateKey = toDateKey(e.date);
           if (!entriesByDate.has(dateKey)) {
             entriesByDate.set(dateKey, new Set());
           }
           entriesByDate.get(dateKey).add(e.habitId.toString());
         });
 
-        // Count success days
         let successDays = 0;
         const dates = getDatesBetween(startDate, effectiveEndDate);
-        
+
         dates.forEach((date) => {
-          const dateKey = normalizeDate(date).toISOString();
+          const dateKey = toDateKey(date);
           const completedHabits = entriesByDate.get(dateKey)?.size || 0;
           const percentage = (completedHabits / totalHabits) * 100;
           if (percentage >= 75) successDays++;
@@ -396,40 +474,32 @@ router.get('/stats/streak', async (req, res) => {
       return res.json({ currentStreak: 0, longestStreak: 0, milestones: [] });
     }
 
-    // Get all entries (last 400 days should be enough)
-    const startDate = new Date();
-    startDate.setDate(startDate.getDate() - 400);
-    startDate.setHours(0, 0, 0, 0);
+    const today = resolveClientToday(req.query.date);
+    const startDate = addUtcCalendarDays(today, -400);
 
     const entries = await HabitEntry.find({
       userId: req.user._id,
       date: { $gte: startDate },
     }).lean();
 
-    // Group entries by date
     const entriesByDate = new Map();
     entries.forEach((e) => {
-      const dateKey = normalizeDate(e.date).toISOString();
+      const dateKey = toDateKey(e.date);
       if (!entriesByDate.has(dateKey)) {
         entriesByDate.set(dateKey, new Set());
       }
       entriesByDate.get(dateKey).add(e.habitId.toString());
     });
 
-    // Calculate streaks
     let currentStreak = 0;
     let longestStreak = 0;
     let tempStreak = 0;
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    // Check from today backwards
-    const checkDate = new Date(today);
+    let checkDate = new Date(today);
     let streakBroken = false;
 
     for (let i = 0; i < 400; i++) {
-      const dateKey = normalizeDate(checkDate).toISOString();
+      const dateKey = toDateKey(checkDate);
       const completedHabits = entriesByDate.get(dateKey)?.size || 0;
       const percentage = (completedHabits / totalHabits) * 100;
       const isSuccess = percentage >= 75;
@@ -447,14 +517,41 @@ router.get('/stats/streak', async (req, res) => {
         tempStreak = 0;
       }
 
-      checkDate.setDate(checkDate.getDate() - 1);
+      checkDate = addUtcCalendarDays(checkDate, -1);
     }
 
     if (tempStreak > longestStreak) {
       longestStreak = tempStreak;
     }
 
-    // Get achieved milestones
+    const HABIT_MILESTONE_DAYS = [30, 50, 75, 100, 150, 200, 250, 300, 365];
+    const existing = await Streak.find({ userId: req.user._id }).lean();
+    const existingSet = new Set(existing.map((m) => m.milestone));
+    const missing = HABIT_MILESTONE_DAYS.filter(
+      (m) => longestStreak >= m && !existingSet.has(m)
+    );
+
+    if (missing.length > 0) {
+      const now = new Date();
+      await Streak.bulkWrite(
+        missing.map((milestone) => ({
+          updateOne: {
+            filter: { userId: req.user._id, milestone },
+            update: {
+              $setOnInsert: {
+                userId: req.user._id,
+                milestone,
+                achievedAt: now,
+                reward: '',
+                notes: '',
+              },
+            },
+            upsert: true,
+          },
+        }))
+      );
+    }
+
     const milestones = await Streak.find({ userId: req.user._id }).sort({ milestone: 1 }).lean();
 
     res.json({
@@ -476,17 +573,14 @@ router.get('/stats/habit-streaks', async (req, res) => {
       return res.json({});
     }
 
-    // Get all entries (last 400 days should be enough)
-    const startDate = new Date();
-    startDate.setDate(startDate.getDate() - 400);
-    startDate.setHours(0, 0, 0, 0);
+    const today = resolveClientToday(req.query.date);
+    const startDate = addUtcCalendarDays(today, -400);
 
     const entries = await HabitEntry.find({
       userId: req.user._id,
       date: { $gte: startDate },
     }).lean();
 
-    // Group entries by habit and date
     const entriesByHabitAndDate = new Map();
     habits.forEach((habit) => {
       entriesByHabitAndDate.set(habit._id.toString(), new Set());
@@ -494,18 +588,14 @@ router.get('/stats/habit-streaks', async (req, res) => {
 
     entries.forEach((e) => {
       const habitId = e.habitId.toString();
-      const dateKey = normalizeDate(e.date).toISOString();
+      const dateKey = toDateKey(e.date);
       if (entriesByHabitAndDate.has(habitId)) {
         entriesByHabitAndDate.get(habitId).add(dateKey);
       }
     });
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
     const habitStreaks = {};
 
-    // Calculate streaks for each habit
     habits.forEach((habit) => {
       const habitId = habit._id.toString();
       const completedDates = entriesByHabitAndDate.get(habitId) || new Set();
@@ -514,12 +604,11 @@ router.get('/stats/habit-streaks', async (req, res) => {
       let longestStreak = 0;
       let tempStreak = 0;
 
-      const checkDate = new Date(today);
+      let checkDate = new Date(today);
       let streakBroken = false;
 
-      // Check from today backwards
       for (let i = 0; i < 400; i++) {
-        const dateKey = normalizeDate(checkDate).toISOString();
+        const dateKey = toDateKey(checkDate);
         const isCompleted = completedDates.has(dateKey);
 
         if (isCompleted) {
@@ -535,7 +624,7 @@ router.get('/stats/habit-streaks', async (req, res) => {
           tempStreak = 0;
         }
 
-        checkDate.setDate(checkDate.getDate() - 1);
+        checkDate = addUtcCalendarDays(checkDate, -1);
       }
 
       if (tempStreak > longestStreak) {
@@ -556,36 +645,54 @@ router.get('/stats/habit-streaks', async (req, res) => {
 
 // ============ STREAKS / MILESTONES ============
 
+const REWARD_MAX = 200;
+const NOTES_MAX = 1000;
+
 // PUT /api/habits/streaks/:milestone - Update milestone reward/notes
 router.put(
   '/streaks/:milestone',
   [
-    body('reward').optional().trim(),
-    body('notes').optional().trim(),
+    body('reward')
+      .optional()
+      .trim()
+      .isLength({ max: REWARD_MAX })
+      .withMessage(`Reward must be at most ${REWARD_MAX} characters`),
+    body('notes')
+      .optional()
+      .trim()
+      .isLength({ max: NOTES_MAX })
+      .withMessage(`Notes must be at most ${NOTES_MAX} characters`),
   ],
   async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
     try {
-      const milestone = parseInt(req.params.milestone);
+      const milestone = parseInt(req.params.milestone, 10);
       const validMilestones = [30, 50, 75, 100, 150, 200, 250, 300, 365];
-      
+
       if (!validMilestones.includes(milestone)) {
         return res.status(400).json({ message: 'Invalid milestone' });
       }
 
-      const streak = await Streak.findOneAndUpdate(
-        { userId: req.user._id, milestone },
-        {
-          userId: req.user._id,
-          milestone,
-          achievedAt: req.body.achievedAt || new Date(),
-          reward: req.body.reward || '',
-          notes: req.body.notes || '',
-        },
-        { upsert: true, new: true }
-      );
+      const reward = req.body.reward !== undefined ? String(req.body.reward).trim() : '';
+      const notes = req.body.notes !== undefined ? String(req.body.notes).trim() : '';
+
+      const existing = await Streak.findOne({ userId: req.user._id, milestone });
+      if (existing) {
+        existing.reward = reward;
+        existing.notes = notes;
+        await existing.save();
+        return res.json(existing);
+      }
+
+      const streak = await Streak.create({
+        userId: req.user._id,
+        milestone,
+        achievedAt: new Date(),
+        reward,
+        notes,
+      });
 
       res.json(streak);
     } catch (err) {
